@@ -1,16 +1,17 @@
-name: oss-bigquery-emulator
-id: ari:cloud:compass:23484180-d1bd-4c45-839d-e8293813a060:component/718b2879-df9c-4359-9225-29d7119893bc/9090129a-03bd-41dc-a860-471a0d3008c3
-description: BigQuery emulator server implemented in Go
 configVersion: 1
+id: ari:cloud:compass:23484180-d1bd-4c45-839d-e8293813a060:component/718b2879-df9c-4359-9225-29d7119893bc/9090129a-03bd-41dc-a860-471a0d3008c3
+name: "BigQuery Emulator"
+slug: bigquery-emulator
+description: >-
+  Go BigQuery emulator that the local platform runs in place of BigQuery.
 typeId: SERVICE
+ownerId: 'ari:cloud:identity::team/5ec8cb10-78a0-48f4-a24b-811b678c0691'
 fields:
+  lifecycle: "Active"
   tier: 4
 links:
-  - name: null
-    type: REPOSITORY
-    url: https://github.com/automatoninc/oss-bigquery-emulator
-relationships:
-  DEPENDS_ON: []
+  - type: REPOSITORY
+    url: "https://github.com/automatoninc/oss-bigquery-emulator"
+    name: "GitHub"
 labels:
   - source:github
-customFields: null

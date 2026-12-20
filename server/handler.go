@@ -565,7 +565,7 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 			return fmt.Errorf("failed to read csv: %w", err)
 		}
 		csvRecords = records
-		if !tableExisted && load.Schema == nil && load.Autodetect {
+		if !tableExisted && hasNoSchemaFields(load.Schema) && load.Autodetect {
 			schema, err := inferCSVSchema(csvRecords, load.SkipLeadingRows)
 			if err != nil {
 				return err
@@ -3214,9 +3214,70 @@ func createTableMetadata(ctx context.Context, tx *connection.Tx, server *Server,
 	return table, nil
 }
 
+// partialBackingTableDropTimeout bounds the cleanup of a partial backing table, which runs even when the request is canceled.
+const partialBackingTableDropTimeout = 5 * time.Second
+
+// dropPartialBackingTable drops the table that a failed load of this request created, so a retry is not a conflict. It runs
+// on a context detached from the request's cancellation. The request has already refused a table that existed before it, so any table found here is the request's own.
+func (h *tablesInsertHandler) dropPartialBackingTable(ctx context.Context, r *tablesInsertRequest, tableID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialBackingTableDropTimeout)
+	defer cancel()
+	table := r.dataset.Table(tableID)
+	if table == nil {
+		return
+	}
+	if err := new(tablesDeleteHandler).Handle(ctx, &tablesDeleteRequest{
+		server: r.server, project: r.project, dataset: r.dataset, table: table,
+	}); err != nil {
+		logger.Logger(ctx).Warn("failed to drop the partial backing table", zap.String("table", tableID), zap.Error(err))
+	}
+}
+
+// createEmptyBackingTable stores an empty table with the given schema, which backs an external table whose source
+// holds no objects yet.
+func (h *tablesInsertHandler) createEmptyBackingTable(ctx context.Context, r *tablesInsertRequest, schema *bigqueryv2.TableSchema) *ServerError {
+	if hasNoSchemaFields(schema) {
+		return errInvalid("external table over an empty source needs a schema with fields")
+	}
+	backing := *r.table
+	backing.ExternalDataConfiguration = nil
+	backing.Schema = schema
+	added := false
+	err := storeInTransaction(ctx, r.server, r.project.ID, r.dataset.ID, func(tx *connection.Tx) error {
+		if _, serverErr := createTableMetadata(ctx, tx, r.server, r.project, r.dataset, &backing); serverErr != nil {
+			return serverErr
+		}
+		added = true
+		return r.server.contentRepo.CreateTable(ctx, tx, &backing)
+	})
+	if err == nil {
+		return nil
+	}
+	if added {
+		r.dataset.ForgetTable(backing.TableReference.TableId)
+	}
+	return tableCreateError(err)
+}
+
+// tableCreateError answers 400 for a schema or identifier the emulator rejects, so a client does not retry it, and the
+// status a typed error carries otherwise.
+func tableCreateError(err error) *ServerError {
+	if errors.Is(err, contentdata.ErrInvalidSchema) {
+		return errInvalid(err.Error())
+	}
+	return asServerError(err)
+}
+
 func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest) (*bigqueryv2.Table, *ServerError) {
 	if r.table.ExternalDataConfiguration != nil {
 		return h.handleExternalTable(ctx, r)
+	}
+	if serverErr := checkTableReference(r); serverErr != nil {
+		return nil, serverErr
+	}
+	isView := r.table.View != nil || r.table.MaterializedView != nil
+	if !isView && r.table.Schema != nil && hasNoSchemaFields(r.table.Schema) {
+		return nil, errInvalid("a table schema needs at least one field")
 	}
 	conn, err := r.server.connMgr.Connection(ctx, r.project.ID, r.dataset.ID)
 	if err != nil {
@@ -3228,7 +3289,6 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 	}
 	defer tx.RollbackIfNotCommitted()
 
-	isView := r.table.View != nil || r.table.MaterializedView != nil
 	if isView {
 		// Create the view first so its resolved column schema can be read
 		// back and recorded in the metadata, as real BigQuery does.
@@ -3247,15 +3307,49 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 	if serverErr != nil {
 		return nil, serverErr
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			r.dataset.ForgetTable(r.table.TableReference.TableId)
+		}
+	}()
 	if !isView && r.table.Schema != nil {
 		if err := r.server.contentRepo.CreateTable(ctx, tx, r.table); err != nil {
-			return nil, errInternalError(err.Error())
+			return nil, tableCreateError(err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, errInternalError(fmt.Errorf("failed to commit table: %w", err).Error())
 	}
+	committed = true
 	return table, nil
+}
+
+// checkTableReference requires a table reference, fills in a missing project or dataset from the request, and rejects one
+// that names another project or dataset.
+func checkTableReference(r *tablesInsertRequest) *ServerError {
+	ref := r.table.TableReference
+	if ref == nil {
+		return errInvalid("table is missing tableReference")
+	}
+	if ref.ProjectId == "" {
+		ref.ProjectId = r.project.ID
+	}
+	if ref.DatasetId == "" {
+		ref.DatasetId = r.dataset.ID
+	}
+	if ref.ProjectId != r.project.ID || ref.DatasetId != r.dataset.ID {
+		return errInvalid("the table reference must name the project and dataset of the request")
+	}
+	if ref.TableId == "" {
+		return errInvalid("table is missing tableId")
+	}
+	return nil
+}
+
+// hasNoSchemaFields treats a nil schema and a schema without fields alike.
+func hasNoSchemaFields(schema *bigqueryv2.TableSchema) bool {
+	return schema == nil || len(schema.Fields) == 0
 }
 
 // handleExternalTable materializes an external table's source data into a
@@ -3265,18 +3359,20 @@ func (h *tablesInsertHandler) Handle(ctx context.Context, r *tablesInsertRequest
 // the table queryable.
 func (h *tablesInsertHandler) handleExternalTable(ctx context.Context, r *tablesInsertRequest) (*bigqueryv2.Table, *ServerError) {
 	edc := r.table.ExternalDataConfiguration
+	if serverErr := checkTableReference(r); serverErr != nil {
+		return nil, serverErr
+	}
 	tableRef := r.table.TableReference
-	if tableRef == nil {
-		return nil, errInvalid("external table is missing tableReference")
-	}
-	if tableRef.ProjectId == "" {
-		tableRef.ProjectId = r.project.ID
-	}
-	if tableRef.DatasetId == "" {
-		tableRef.DatasetId = r.dataset.ID
-	}
 	if len(edc.SourceUris) == 0 {
 		return nil, errInvalid("external table is missing sourceUris")
+	}
+	switch edc.SourceFormat {
+	case "CSV", "PARQUET", "NEWLINE_DELIMITED_JSON":
+	default:
+		return nil, errInvalid(fmt.Sprintf("unsupported external table sourceFormat %q", edc.SourceFormat))
+	}
+	if r.dataset.Table(tableRef.TableId) != nil {
+		return nil, errDuplicate(fmt.Errorf("table %s: %w", tableRef.TableId, metadata.ErrDuplicatedTable).Error())
 	}
 
 	// Translate the external data configuration into a load job and route it
@@ -3290,8 +3386,16 @@ func (h *tablesInsertHandler) handleExternalTable(ctx context.Context, r *tables
 		Schema:            edc.Schema,
 		CreateDisposition: "CREATE_IF_NEEDED",
 	}
-	if load.Schema == nil {
+	if hasNoSchemaFields(load.Schema) {
 		load.Schema = r.table.Schema
+	}
+	noSchema := hasNoSchemaFields(load.Schema)
+	if noSchema {
+		load.Schema = nil
+	}
+	// Only a CSV source can infer its schema, so any other source needs one before the load writes anything.
+	if noSchema && !(edc.SourceFormat == "CSV" && edc.Autodetect) {
+		return nil, errInvalid("external table needs a schema with fields unless it is a CSV source with autodetect")
 	}
 	if csv := edc.CsvOptions; csv != nil {
 		load.Quote = csv.Quote
@@ -3310,6 +3414,7 @@ func (h *tablesInsertHandler) handleExternalTable(ctx context.Context, r *tables
 		project: r.project,
 		job:     job,
 	}); err != nil {
+		h.dropPartialBackingTable(ctx, r, tableRef.TableId)
 		return nil, errInvalid(fmt.Sprintf("failed to load external table data: %s", err))
 	}
 
@@ -3317,8 +3422,27 @@ func (h *tablesInsertHandler) handleExternalTable(ctx context.Context, r *tables
 	// its metadata so it round-trips on tables.get and tables.list.
 	table := r.dataset.Table(tableRef.TableId)
 	if table == nil {
+		// No object matched the source URIs, so the load wrote nothing. An external table over an empty source is an
+		// empty table.
+		logger.Logger(ctx).Warn(
+			"no object matched the external table source URIs; creating an empty table",
+			zap.String("table", tableRef.TableId),
+			zap.Strings("sourceUris", edc.SourceUris),
+		)
+		if serverErr := h.createEmptyBackingTable(ctx, r, load.Schema); serverErr != nil {
+			return nil, serverErr
+		}
+		table = r.dataset.Table(tableRef.TableId)
+	}
+	if table == nil {
 		return nil, errInternalError("external table backing data was not created")
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			h.dropPartialBackingTable(ctx, r, tableRef.TableId)
+		}
+	}()
 	content, err := table.Content()
 	if err != nil {
 		return nil, errInternalError(err.Error())
@@ -3348,6 +3472,7 @@ func (h *tablesInsertHandler) handleExternalTable(ctx context.Context, r *tables
 	if err := tx.Commit(); err != nil {
 		return nil, errInternalError(err.Error())
 	}
+	committed = true
 	return content, nil
 }
 

@@ -103,7 +103,11 @@ func (d *Dataset) AddTable(ctx context.Context, tx *sql.Tx, table *Table) error 
 	if err := d.insertTable(ctx, tx, table); err != nil {
 		return err
 	}
-	return d.repo.UpdateDatasetChildIDs(ctx, tx, d)
+	if err := d.repo.UpdateDatasetChildIDs(ctx, tx, d); err != nil {
+		d.ForgetTable(table.ID)
+		return err
+	}
+	return nil
 }
 
 func (d *Dataset) insertTable(ctx context.Context, tx *sql.Tx, table *Table) error {
@@ -118,6 +122,20 @@ func (d *Dataset) insertTable(ctx context.Context, tx *sql.Tx, table *Table) err
 	d.tables = append(d.tables, table)
 	d.tableMap[table.ID] = table
 	return nil
+}
+
+// ForgetTable drops a table from memory only, for a table whose insert the store rolled back.
+func (d *Dataset) ForgetTable(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.tableMap, id)
+	kept := make([]*Table, 0, len(d.tables))
+	for _, table := range d.tables {
+		if table.ID != id {
+			kept = append(kept, table)
+		}
+	}
+	d.tables = kept
 }
 
 func (d *Dataset) Table(id string) *Table {

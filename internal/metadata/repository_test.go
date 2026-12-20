@@ -192,6 +192,33 @@ func TestAddTableKeepsAResourceChangeStoredAfterTheDatasetWasLoaded(t *testing.T
 	}
 }
 
+func TestAddTableForgetsTheTableWhenStoringTheChildIDsFails(t *testing.T) {
+	repo := newTestRepository(t)
+	addTestDataset(t, repo, "dataset")
+	dataset := storedDataset(t, repo, "dataset")
+	ctx := context.Background()
+	conn, err := repo.getConnection(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DROP TABLE datasets"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := dataset.AddTable(ctx, tx, NewTable(repo, "project", "dataset", "table", map[string]interface{}{})); err == nil {
+		t.Fatal("AddTable succeeded although the child IDs could not be stored")
+	}
+	if dataset.Table("table") != nil {
+		t.Error("the dataset still holds a table whose store failed")
+	}
+}
+
 func TestDeleteModelKeepsAResourceChangeStoredAfterTheDatasetWasLoaded(t *testing.T) {
 	repo := newTestRepository(t)
 	addTestDataset(t, repo, "dataset")

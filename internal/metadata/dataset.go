@@ -60,46 +60,6 @@ func (d *Dataset) Content() *bigqueryv2.Dataset {
 	return d.content
 }
 
-func (d *Dataset) UpdateContentIfExists(newContent *bigqueryv2.Dataset) {
-	if newContent.Description != "" {
-		d.content.Description = newContent.Description
-	}
-	if newContent.Etag != "" {
-		d.content.Etag = newContent.Etag
-	}
-	if newContent.FriendlyName != "" {
-		d.content.FriendlyName = newContent.FriendlyName
-	}
-	if d.content.IsCaseInsensitive != newContent.IsCaseInsensitive {
-		d.content.IsCaseInsensitive = newContent.IsCaseInsensitive
-	}
-	if newContent.Kind != "" {
-		d.content.Kind = newContent.Kind
-	}
-	if len(newContent.Labels) != 0 {
-		d.content.Labels = newContent.Labels
-	}
-	if newContent.LastModifiedTime != 0 {
-		d.content.LastModifiedTime = newContent.LastModifiedTime
-	}
-	if newContent.Location != "" {
-		d.content.Location = newContent.Location
-	}
-	if newContent.MaxTimeTravelHours != 0 {
-		d.content.MaxTimeTravelHours = newContent.MaxTimeTravelHours
-	}
-	if newContent.SatisfiesPzs {
-		d.content.SatisfiesPzs = newContent.SatisfiesPzs
-	}
-	if newContent.SelfLink != "" {
-		d.content.SelfLink = newContent.SelfLink
-	}
-}
-
-func (d *Dataset) UpdateContent(newContent *bigqueryv2.Dataset) {
-	d.content = newContent
-}
-
 func (d *Dataset) Insert(ctx context.Context, tx *sql.Tx) error {
 	return d.repo.AddDataset(ctx, tx, d)
 }
@@ -108,7 +68,16 @@ func (d *Dataset) Delete(ctx context.Context, tx *sql.Tx) error {
 	return d.repo.DeleteDataset(ctx, tx, d)
 }
 
+// DeleteModel and AddTable store the child IDs after releasing d.mu, because UpdateDatasetChildIDs reads them under
+// d.mu.
 func (d *Dataset) DeleteModel(ctx context.Context, tx *sql.Tx, id string) error {
+	if err := d.removeModel(ctx, tx, id); err != nil {
+		return err
+	}
+	return d.repo.UpdateDatasetChildIDs(ctx, tx, d)
+}
+
+func (d *Dataset) removeModel(ctx context.Context, tx *sql.Tx, id string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	model, exists := d.modelMap[id]
@@ -127,29 +96,27 @@ func (d *Dataset) DeleteModel(ctx context.Context, tx *sql.Tx, id string) error 
 	}
 	d.models = newModels
 	delete(d.modelMap, id)
-	if err := d.repo.UpdateDataset(ctx, tx, d); err != nil {
-		return err
-	}
 	return nil
 }
 
 func (d *Dataset) AddTable(ctx context.Context, tx *sql.Tx, table *Table) error {
+	if err := d.insertTable(ctx, tx, table); err != nil {
+		return err
+	}
+	return d.repo.UpdateDatasetChildIDs(ctx, tx, d)
+}
+
+func (d *Dataset) insertTable(ctx context.Context, tx *sql.Tx, table *Table) error {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	if _, exists := d.tableMap[table.ID]; exists {
-		d.mu.Unlock()
 		return fmt.Errorf("table %s: %w", table.ID, ErrDuplicatedTable)
 	}
 	if err := table.Insert(ctx, tx); err != nil {
-		d.mu.Unlock()
 		return err
 	}
 	d.tables = append(d.tables, table)
 	d.tableMap[table.ID] = table
-	d.mu.Unlock()
-
-	if err := d.repo.UpdateDataset(ctx, tx, d); err != nil {
-		return err
-	}
 	return nil
 }
 

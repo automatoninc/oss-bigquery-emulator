@@ -624,21 +624,69 @@ func (r *Repository) AddDataset(ctx context.Context, tx *sql.Tx, dataset *Datase
 	return nil
 }
 
-func (r *Repository) UpdateDataset(ctx context.Context, tx *sql.Tx, dataset *Dataset) error {
-	metadata, err := json.Marshal(dataset.content)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(
-		"UPDATE datasets SET tableIDs = @tableIDs, modelIDs = @modelIDs, routineIDs = @routineIDs, metadata = @metadata WHERE projectID = @projectID AND id = @id",
+// UpdateDatasetChildIDs stores the table, model, and routine ids of the dataset and leaves the stored resource alone,
+// so a dataset loaded before a resource change cannot overwrite that change.
+func (r *Repository) UpdateDatasetChildIDs(ctx context.Context, tx *sql.Tx, dataset *Dataset) error {
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE datasets SET tableIDs = @tableIDs, modelIDs = @modelIDs, routineIDs = @routineIDs WHERE projectID = @projectID AND id = @id",
 		sql.Named("id", dataset.ID),
 		sql.Named("projectID", dataset.ProjectID),
 		sql.Named("tableIDs", dataset.TableIDs()),
 		sql.Named("modelIDs", dataset.ModelIDs()),
 		sql.Named("routineIDs", dataset.RoutineIDs()),
-		sql.Named("metadata", string(metadata)),
 	); err != nil {
 		return err
+	}
+	return nil
+}
+
+// ErrDatasetNotFound marks a write to a dataset that the store no longer holds.
+var ErrDatasetNotFound = errors.New("dataset is not found")
+
+// FindDatasetContentInTx reads the stored dataset resource within tx, so a caller can read and update it atomically. It
+// returns nil when the dataset is not stored.
+func (r *Repository) FindDatasetContentInTx(ctx context.Context, tx *sql.Tx, projectID, datasetID string) (*bigqueryv2.Dataset, error) {
+	var metadata string
+	err := tx.QueryRowContext(ctx,
+		"SELECT metadata FROM datasets WHERE projectID = @projectID AND id = @id",
+		sql.Named("projectID", projectID),
+		sql.Named("id", datasetID),
+	).Scan(&metadata)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var content bigqueryv2.Dataset
+	if err := json.Unmarshal([]byte(metadata), &content); err != nil {
+		return nil, err
+	}
+	return &content, nil
+}
+
+// UpdateDatasetContent stores content as the dataset resource and leaves the table, model, and routine ids as they are.
+// It does not change a loaded dataset.
+func (r *Repository) UpdateDatasetContent(ctx context.Context, tx *sql.Tx, projectID, datasetID string, content *bigqueryv2.Dataset) error {
+	metadata, err := json.Marshal(content)
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(
+		"UPDATE datasets SET metadata = @metadata WHERE projectID = @projectID AND id = @id",
+		sql.Named("id", datasetID),
+		sql.Named("projectID", projectID),
+		sql.Named("metadata", string(metadata)),
+	)
+	if err != nil {
+		return err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if updated == 0 {
+		return fmt.Errorf("dataset %s: %w", datasetID, ErrDatasetNotFound)
 	}
 	return nil
 }

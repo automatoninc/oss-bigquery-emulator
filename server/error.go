@@ -61,6 +61,7 @@ const (
 	BillingNotEnabled        ErrorReason = "billingNotEnabled"
 	BillingTierLimitExceeded ErrorReason = "billingTierLimitExceeded"
 	Blocked                  ErrorReason = "blocked"
+	ConditionNotMet          ErrorReason = "conditionNotMet"
 	Duplicate                ErrorReason = "duplicate"
 	InternalError            ErrorReason = "internalError"
 	Invalid                  ErrorReason = "invalid"
@@ -116,6 +117,14 @@ func errBlocked(msg string) *ServerError {
 	return &ServerError{
 		Status:  http.StatusForbidden,
 		Reason:  Blocked,
+		Message: msg,
+	}
+}
+
+func errConditionNotMet(msg string) *ServerError {
+	return &ServerError{
+		Status:  http.StatusPreconditionFailed,
+		Reason:  ConditionNotMet,
 		Message: msg,
 	}
 }

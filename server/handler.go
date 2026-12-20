@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -804,12 +805,7 @@ func (h *datasetsDeleteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		// non-empty dataset) so the client sees the real HTTP status
 		// rather than the 500 retry-forever loop a blanket wrap would
 		// cause.
-		var serr *ServerError
-		if errors.As(err, &serr) {
-			errorResponse(ctx, w, serr)
-			return
-		}
-		errorResponse(ctx, w, errInternalError(err.Error()))
+		errorResponse(ctx, w, asServerError(err))
 		return
 	}
 }
@@ -877,6 +873,7 @@ func (h *datasetsGetHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		server:  server,
 		project: project,
 		dataset: dataset,
+		baseURL: requestBaseURL(r),
 	})
 	if err != nil {
 		errorResponse(ctx, w, errInternalError(err.Error()))
@@ -889,14 +886,12 @@ type datasetsGetRequest struct {
 	server  *Server
 	project *metadata.Project
 	dataset *metadata.Dataset
+	baseURL string
 }
 
 func (h *datasetsGetHandler) Handle(ctx context.Context, r *datasetsGetRequest) (*bigqueryv2.Dataset, error) {
 	newContent := *r.dataset.Content()
-	newContent.DatasetReference = &bigqueryv2.DatasetReference{
-		ProjectId: r.project.ID,
-		DatasetId: r.dataset.ID,
-	}
+	fillDatasetResource(&newContent, r.project.ID, r.dataset.ID, r.baseURL)
 	return &newContent, nil
 }
 
@@ -913,77 +908,60 @@ func (h *datasetsInsertHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		server:  server,
 		project: project,
 		dataset: &dataset,
+		baseURL: requestBaseURL(r),
 	})
 	if err != nil {
-		var serr *ServerError
-		if errors.As(err, &serr) {
-			errorResponse(ctx, w, serr)
-			return
-		}
-		errorResponse(ctx, w, errInternalError(err.Error()))
+		errorResponse(ctx, w, asServerError(err))
 		return
 	}
 	encodeResponse(ctx, w, res)
 }
 
+var datasetIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
 type datasetsInsertRequest struct {
 	server  *Server
 	project *metadata.Project
 	dataset *bigqueryv2.Dataset
+	baseURL string
 }
 
-func (h *datasetsInsertHandler) Handle(ctx context.Context, r *datasetsInsertRequest) (*bigqueryv2.DatasetListDatasets, error) {
+func (h *datasetsInsertHandler) Handle(ctx context.Context, r *datasetsInsertRequest) (*bigqueryv2.Dataset, error) {
 	if r.dataset.DatasetReference == nil {
-		return nil, fmt.Errorf("DatasetReference is nil")
+		return nil, errInvalid("DatasetReference is nil")
 	}
 	datasetID := r.dataset.DatasetReference.DatasetId
 	if datasetID == "" {
-		return nil, fmt.Errorf("dataset id is empty")
+		return nil, errInvalid("dataset id is empty")
 	}
-	conn, err := r.server.connMgr.Connection(ctx, r.project.ID, datasetID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get connection: %w", err)
+	if !datasetIDPattern.MatchString(datasetID) {
+		return nil, errInvalid("dataset id may contain only letters, digits, and underscores")
 	}
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start transaction: %w", err)
-	}
-	defer tx.RollbackIfNotCommitted()
-
-	if err := r.project.AddDataset(
-		ctx,
-		tx.Tx(),
-		metadata.NewDataset(
-			r.server.metaRepo,
-			r.project.ID,
-			datasetID,
-			r.dataset,
-			nil,
-			nil,
-			nil,
-		),
-	); err != nil {
+	stampNewDataset(r.dataset)
+	r.dataset.DatasetReference = &bigqueryv2.DatasetReference{ProjectId: r.project.ID, DatasetId: datasetID}
+	if err := storeInTransaction(ctx, r.server, r.project.ID, datasetID, func(tx *connection.Tx) error {
+		return r.project.AddDataset(
+			ctx,
+			tx.Tx(),
+			metadata.NewDataset(
+				r.server.metaRepo,
+				r.project.ID,
+				datasetID,
+				r.dataset,
+				nil,
+				nil,
+				nil,
+			),
+		)
+	}); err != nil {
 		if errors.Is(err, metadata.ErrDuplicatedDataset) {
 			return nil, errDuplicate(err.Error())
 		}
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &bigqueryv2.DatasetListDatasets{
-		DatasetReference: &bigqueryv2.DatasetReference{
-			ProjectId: r.project.ID,
-			DatasetId: datasetID,
-		},
-		Id:              datasetID,
-		FriendlyName:    r.dataset.FriendlyName,
-		Kind:            r.dataset.Kind,
-		Labels:          r.dataset.Labels,
-		Location:        r.dataset.Location,
-		ForceSendFields: r.dataset.ForceSendFields,
-		NullFields:      r.dataset.NullFields,
-	}, nil
+	res := *r.dataset
+	fillDatasetResource(&res, r.project.ID, datasetID, r.baseURL)
+	return &res, nil
 }
 
 func (h *datasetsListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1009,19 +987,18 @@ type datasetsListRequest struct {
 func (h *datasetsListHandler) Handle(ctx context.Context, r *datasetsListRequest) (*bigqueryv2.DatasetList, error) {
 	datasetsRes := []*bigqueryv2.DatasetListDatasets{}
 	for _, dataset := range r.project.Datasets() {
-		content := dataset.Content()
+		resource := *dataset.Content()
+		fillDatasetIdentity(&resource, r.project.ID, dataset.ID)
 		datasetsRes = append(datasetsRes, &bigqueryv2.DatasetListDatasets{
-			DatasetReference: &bigqueryv2.DatasetReference{
-				ProjectId: r.project.ID,
-				DatasetId: dataset.ID,
-			},
-			FriendlyName:    content.FriendlyName,
-			Id:              dataset.ID,
-			Kind:            content.Kind,
-			Labels:          content.Labels,
-			Location:        content.Location,
-			ForceSendFields: content.ForceSendFields,
-			NullFields:      content.NullFields,
+			DatasetReference:         resource.DatasetReference,
+			ExternalDatasetReference: resource.ExternalDatasetReference,
+			FriendlyName:             resource.FriendlyName,
+			Id:                       resource.Id,
+			Kind:                     resource.Kind,
+			Labels:                   resource.Labels,
+			Location:                 resource.Location,
+			ForceSendFields:          resource.ForceSendFields,
+			NullFields:               resource.NullFields,
 		})
 	}
 	return &bigqueryv2.DatasetList{
@@ -1031,74 +1008,172 @@ func (h *datasetsListHandler) Handle(ctx context.Context, r *datasetsListRequest
 
 func (h *datasetsPatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	server := serverFromContext(ctx)
-	project := projectFromContext(ctx)
-	dataset := datasetFromContext(ctx)
-	var newDataset bigqueryv2.Dataset
-	if err := json.NewDecoder(r.Body).Decode(&newDataset); err != nil {
-		errorResponse(ctx, w, errInvalid(err.Error()))
+	req, serverErr := newDatasetWriteRequest(r)
+	if serverErr != nil {
+		errorResponse(ctx, w, serverErr)
 		return
 	}
-	res, err := h.Handle(ctx, &datasetsPatchRequest{
-		server:     server,
-		project:    project,
-		dataset:    dataset,
-		newDataset: &newDataset,
-	})
+	res, err := h.Handle(ctx, req)
 	if err != nil {
-		errorResponse(ctx, w, errInternalError(err.Error()))
+		errorResponse(ctx, w, asServerError(err))
 		return
 	}
 	encodeResponse(ctx, w, res)
 }
 
-type datasetsPatchRequest struct {
-	server     *Server
-	project    *metadata.Project
-	dataset    *metadata.Dataset
-	newDataset *bigqueryv2.Dataset
-}
-
-func (h *datasetsPatchHandler) Handle(ctx context.Context, r *datasetsPatchRequest) (*bigqueryv2.Dataset, error) {
-	r.dataset.UpdateContentIfExists(r.newDataset)
-	newContent := *r.dataset.Content()
-	return &newContent, nil
+func (h *datasetsPatchHandler) Handle(ctx context.Context, r *datasetWriteRequest) (*bigqueryv2.Dataset, error) {
+	return r.write(ctx, func(current bigqueryv2.Dataset) bigqueryv2.Dataset {
+		return patchedDataset(current, r.newDataset, r.sent)
+	})
 }
 
 func (h *datasetsUpdateHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	server := serverFromContext(ctx)
-	project := projectFromContext(ctx)
-	dataset := datasetFromContext(ctx)
-	var newDataset bigqueryv2.Dataset
-	if err := json.NewDecoder(r.Body).Decode(&newDataset); err != nil {
-		errorResponse(ctx, w, errInvalid(err.Error()))
+	req, serverErr := newDatasetWriteRequest(r)
+	if serverErr != nil {
+		errorResponse(ctx, w, serverErr)
 		return
 	}
-	res, err := h.Handle(ctx, &datasetsUpdateRequest{
-		server:     server,
-		project:    project,
-		dataset:    dataset,
-		newDataset: &newDataset,
-	})
+	res, err := h.Handle(ctx, req)
 	if err != nil {
-		errorResponse(ctx, w, errInternalError(err.Error()))
+		errorResponse(ctx, w, asServerError(err))
 		return
 	}
 	encodeResponse(ctx, w, res)
 }
 
-type datasetsUpdateRequest struct {
+func (h *datasetsUpdateHandler) Handle(ctx context.Context, r *datasetWriteRequest) (*bigqueryv2.Dataset, error) {
+	return r.write(ctx, func(current bigqueryv2.Dataset) bigqueryv2.Dataset {
+		return replacedDataset(current, r.newDataset, r.project.ID, r.dataset.ID)
+	})
+}
+
+// datasetWriteRequest is a datasets.patch or datasets.update request. sent holds the raw value of each field the body
+// sends.
+type datasetWriteRequest struct {
+	updateMode string
+	ifMatch    string
 	server     *Server
 	project    *metadata.Project
 	dataset    *metadata.Dataset
 	newDataset *bigqueryv2.Dataset
+	sent       map[string]json.RawMessage
+	baseURL    string
 }
 
-func (h *datasetsUpdateHandler) Handle(ctx context.Context, r *datasetsUpdateRequest) (*bigqueryv2.Dataset, error) {
-	r.dataset.UpdateContent(r.newDataset)
-	newContent := *r.dataset.Content()
-	return &newContent, nil
+// validUpdateMode reports whether mode is empty or an updateMode value of the discovery document.
+func validUpdateMode(mode string) bool {
+	switch mode {
+	case "", "UPDATE_MODE_UNSPECIFIED", "UPDATE_METADATA", "UPDATE_ACL", "UPDATE_FULL":
+		return true
+	}
+	return false
+}
+
+func newDatasetWriteRequest(r *http.Request) (*datasetWriteRequest, *ServerError) {
+	ctx := r.Context()
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, errInvalid(err.Error())
+	}
+	mode := r.URL.Query().Get("updateMode")
+	if !validUpdateMode(mode) {
+		return nil, errInvalid(fmt.Sprintf("unknown updateMode %q", mode))
+	}
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal(body, &sent); err != nil || sent == nil {
+		return nil, errInvalid("the request body must be a JSON object")
+	}
+	var newDataset bigqueryv2.Dataset
+	if err := json.Unmarshal(body, &newDataset); err != nil {
+		return nil, errInvalid(err.Error())
+	}
+	return &datasetWriteRequest{
+		updateMode: mode,
+		ifMatch:    strings.Join(r.Header.Values("If-Match"), ", "),
+		server:     serverFromContext(ctx),
+		project:    projectFromContext(ctx),
+		dataset:    datasetFromContext(ctx),
+		newDataset: &newDataset,
+		sent:       sent,
+		baseURL:    requestBaseURL(r),
+	}, nil
+}
+
+// write stores the resource that change makes of the current one. It reads the stored resource, checks If-Match, and
+// writes in one transaction.
+func (r *datasetWriteRequest) write(ctx context.Context, change func(current bigqueryv2.Dataset) bigqueryv2.Dataset) (*bigqueryv2.Dataset, error) {
+	var changed bigqueryv2.Dataset
+	err := storeInTransaction(ctx, r.server, r.project.ID, r.dataset.ID, func(tx *connection.Tx) error {
+		stored, err := storedDatasetContent(ctx, tx, r.server, r.project.ID, r.dataset.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkIfMatch(r.ifMatch, r.project.ID, r.dataset.ID, stored); err != nil {
+			return err
+		}
+		current := *stored
+		changed = applyUpdateMode(current, change(current), r.updateMode)
+		return r.server.metaRepo.UpdateDatasetContent(ctx, tx.Tx(), r.project.ID, r.dataset.ID, &changed)
+	})
+	if err != nil {
+		if errors.Is(err, metadata.ErrDatasetNotFound) {
+			return nil, errNotFound(err.Error())
+		}
+		return nil, err
+	}
+	fillDatasetResource(&changed, r.project.ID, r.dataset.ID, r.baseURL)
+	return &changed, nil
+}
+
+// asServerError answers with the status a typed error carries, and 500 for any other failure.
+func asServerError(err error) *ServerError {
+	var serverErr *ServerError
+	if errors.As(err, &serverErr) {
+		return serverErr
+	}
+	return errInternalError(err.Error())
+}
+
+// storedDatasetContent reads the dataset resource from the store within tx.
+func storedDatasetContent(ctx context.Context, tx *connection.Tx, server *Server, projectID, datasetID string) (*bigqueryv2.Dataset, error) {
+	content, err := server.metaRepo.FindDatasetContentInTx(ctx, tx.Tx(), projectID, datasetID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read dataset %s: %w", datasetID, err)
+	}
+	if content == nil {
+		return nil, errNotFound(fmt.Sprintf("dataset %s is not found", datasetID))
+	}
+	return content, nil
+}
+
+// checkIfMatch answers 412 when the request names an etag that is no longer the dataset's.
+func checkIfMatch(header, projectID, datasetID string, stored *bigqueryv2.Dataset) error {
+	if header == "" {
+		return nil
+	}
+	current := *stored
+	fillDatasetResource(&current, projectID, datasetID, "")
+	if etagMatches(header, current.Etag) {
+		return nil
+	}
+	return errConditionNotMet("the etag in If-Match is not the current etag of the dataset")
+}
+
+func storeInTransaction(ctx context.Context, server *Server, projectID, datasetID string, change func(tx *connection.Tx) error) error {
+	conn, err := server.connMgr.Connection(ctx, projectID, datasetID)
+	if err != nil {
+		return fmt.Errorf("failed to get connection: %w", err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start transaction: %w", err)
+	}
+	defer tx.RollbackIfNotCommitted()
+	if err := change(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (h *jobsCancelHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

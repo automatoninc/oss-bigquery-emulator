@@ -2602,7 +2602,11 @@ func (h *routinesInsertHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		routine: &routine,
 	})
 	if err != nil {
-		errorResponse(ctx, w, errInternalError(err.Error()))
+		if errors.Is(err, contentdata.ErrInvalidRoutine) {
+			errorResponse(ctx, w, errInvalid(err.Error()))
+			return
+		}
+		errorResponse(ctx, w, asServerError(err))
 		return
 	}
 	encodeResponse(ctx, w, res)
@@ -2616,19 +2620,12 @@ type routinesInsertRequest struct {
 }
 
 func (h *routinesInsertHandler) Handle(ctx context.Context, r *routinesInsertRequest) (*bigqueryv2.Routine, error) {
-	conn, err := r.server.connMgr.Connection(ctx, r.project.ID, r.dataset.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get connection: %w", err)
+	if ref := r.routine.RoutineReference; ref == nil || ref.RoutineId == "" || ref.ProjectId != r.project.ID || ref.DatasetId != r.dataset.ID {
+		return nil, fmt.Errorf("%w: the routine reference must name the routine, project and dataset of the request", contentdata.ErrInvalidRoutine)
 	}
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.RollbackIfNotCommitted()
-	if err := r.server.contentRepo.AddRoutineByMetaData(ctx, tx, r.routine); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := storeInTransaction(ctx, r.server, r.project.ID, r.dataset.ID, func(tx *connection.Tx) error {
+		return r.server.contentRepo.AddRoutineByMetaData(ctx, tx, r.routine)
+	}); err != nil {
 		return nil, err
 	}
 	return r.routine, nil

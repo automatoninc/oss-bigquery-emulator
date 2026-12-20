@@ -1,9 +1,40 @@
 package contentdata
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
+
+func TestIsDefinitionError(t *testing.T) {
+	definitionErrors := []string{
+		"failed to parse statement: INVALID_ARGUMENT: Syntax error: Unexpected end of statement [at 1:15]",
+		"failed to analyze: INVALID_ARGUMENT: Function not found: NO_SUCH_FUNCTION [at 1:8]",
+		"INVALID_ARGUMENT: Unrecognized name: missing_column [at 1:8]",
+		"Syntax error: Expected \")\" but got end of statement",
+		"failed to parse function body",
+		"failed to analyze function body",
+	}
+	for _, message := range definitionErrors {
+		if !isDefinitionError(fmt.Errorf("failed to create routine: %w", errors.New(message))) {
+			t.Errorf("isDefinitionError(%q) = false, want true", message)
+		}
+	}
+
+	otherErrors := []error{
+		errors.New("database is locked"),
+		errors.New("failed to get connection: sql: database is closed"),
+		context.Canceled,
+		context.DeadlineExceeded,
+	}
+	for _, err := range otherErrors {
+		if isDefinitionError(err) {
+			t.Errorf("isDefinitionError(%q) = true, want false", err)
+		}
+	}
+}
 
 func TestValidateIdent(t *testing.T) {
 	valid := []string{

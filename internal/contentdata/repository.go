@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -787,8 +789,117 @@ const (
 	LanguageTypeJavaScript RoutineLanguageType = "JavaScript"
 )
 
+// ErrInvalidRoutine marks a routine definition that the emulator rejects, such as a language it cannot run or a body it
+// cannot parse. A client must not retry the request.
+var ErrInvalidRoutine = errors.New("invalid routine")
+
+// isDefinitionError reports whether the engine rejected the routine definition itself, as opposed to failing for a
+// reason that has nothing to do with the request.
+func isDefinitionError(err error) bool {
+	message := err.Error()
+	for _, marker := range []string{"failed to parse", "failed to analyze", "Syntax error", "Function not found", "Unrecognized name"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// quoteRoutineName backtick-quotes a name that routineArgumentName has already accepted, so a reserved word parses.
+func quoteRoutineName(name string) string {
+	return "`" + name + "`"
+}
+
+// routineArgumentName matches a name that can be written unquoted in a routine signature.
+var routineArgumentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// routineTypeKindRange has no constant in the types package.
+const routineTypeKindRange = "RANGE"
+
+// routineTypeKinds holds the scalar and composite kinds that may appear in a routine signature.
+var routineTypeKinds = map[string]bool{
+	string(types.INT64): true, string(types.BOOL): true, string(types.FLOAT64): true, string(types.STRING): true,
+	string(types.BYTES): true, string(types.TIMESTAMP): true, string(types.DATE): true, string(types.TIME): true,
+	string(types.DATETIME): true, string(types.INTERVAL): true, string(types.GEOGRAPHY): true,
+	string(types.NUMERIC): true, string(types.BIGNUMERIC): true, string(types.JSON): true,
+	string(types.ARRAY): true, string(types.STRUCT): true, routineTypeKindRange: true,
+}
+
+// routineRangeElementKinds holds the kinds a RANGE may span.
+var routineRangeElementKinds = map[string]bool{
+	string(types.DATE): true, string(types.DATETIME): true, string(types.TIMESTAMP): true,
+}
+
+// routineTypeSignature writes the full type, with the element, field and range types nested inside it. It rejects
+// a kind that is not allowed, a missing nested type, and a nested type that does not belong to the kind.
+func routineTypeSignature(dataType *bigqueryv2.StandardSqlDataType) (string, error) {
+	if dataType == nil {
+		return "", fmt.Errorf("%w: missing nested type", ErrInvalidRoutine)
+	}
+	kind := strings.ToUpper(dataType.TypeKind)
+	if !routineTypeKinds[kind] {
+		return "", fmt.Errorf("%w: invalid type kind %q", ErrInvalidRoutine, dataType.TypeKind)
+	}
+	if (kind != string(types.ARRAY) && dataType.ArrayElementType != nil) ||
+		(kind != string(types.STRUCT) && dataType.StructType != nil) ||
+		(kind != routineTypeKindRange && dataType.RangeElementType != nil) {
+		return "", fmt.Errorf("%w: type %s has a nested type that does not belong to it", ErrInvalidRoutine, kind)
+	}
+	switch kind {
+	case string(types.ARRAY):
+		if dataType.ArrayElementType != nil && strings.EqualFold(dataType.ArrayElementType.TypeKind, string(types.ARRAY)) {
+			return "", fmt.Errorf("%w: an array cannot hold an array", ErrInvalidRoutine)
+		}
+		element, err := routineTypeSignature(dataType.ArrayElementType)
+		if err != nil {
+			return "", err
+		}
+		return "ARRAY<" + element + ">", nil
+	case string(types.STRUCT):
+		if dataType.StructType == nil || len(dataType.StructType.Fields) == 0 {
+			return "", fmt.Errorf("%w: a struct needs at least one field", ErrInvalidRoutine)
+		}
+		fields := make([]string, 0, len(dataType.StructType.Fields))
+		for _, field := range dataType.StructType.Fields {
+			if field == nil {
+				return "", fmt.Errorf("%w: invalid struct field", ErrInvalidRoutine)
+			}
+			if field.Name != "" && !routineArgumentName.MatchString(field.Name) {
+				return "", fmt.Errorf("%w: invalid struct field name", ErrInvalidRoutine)
+			}
+			fieldType, err := routineTypeSignature(field.Type)
+			if err != nil {
+				return "", err
+			}
+			if field.Name == "" {
+				fields = append(fields, fieldType)
+			} else {
+				fields = append(fields, quoteRoutineName(field.Name)+" "+fieldType)
+			}
+		}
+		return "STRUCT<" + strings.Join(fields, ", ") + ">", nil
+	case routineTypeKindRange:
+		if dataType.RangeElementType == nil {
+			return "", fmt.Errorf("%w: a range must span DATE, DATETIME or TIMESTAMP", ErrInvalidRoutine)
+		}
+		elementKind := strings.ToUpper(dataType.RangeElementType.TypeKind)
+		if !routineRangeElementKinds[elementKind] {
+			return "", fmt.Errorf("%w: a range must span DATE, DATETIME or TIMESTAMP", ErrInvalidRoutine)
+		}
+		element, err := routineTypeSignature(dataType.RangeElementType)
+		if err != nil {
+			return "", err
+		}
+		return "RANGE<" + element + ">", nil
+	}
+	return kind, nil
+}
+
 func (r *Repository) AddRoutineByMetaData(ctx context.Context, tx *connection.Tx, routine *bigqueryv2.Routine) error {
 	ref := routine.RoutineReference
+	if ref == nil {
+		return fmt.Errorf("%w: missing routineReference", ErrInvalidRoutine)
+	}
 	tx.SetProjectAndDataset(ref.ProjectId, ref.DatasetId)
 	if err := tx.ContentRepoMode(); err != nil {
 		return err
@@ -806,38 +917,59 @@ func (r *Repository) AddRoutineByMetaData(ctx context.Context, tx *connection.Tx
 	case TableValuedFunctionType:
 		routineType = "CREATE TABLE FUNCTION"
 	default:
-		return fmt.Errorf("invalid routine type %s", routine.RoutineType)
+		return fmt.Errorf("%w: invalid routine type %s", ErrInvalidRoutine, routine.RoutineType)
 	}
-	switch RoutineLanguageType(routine.Language) {
-	case LanguageTypeSQL:
-	case LanguageTypeJavaScript:
-		return fmt.Errorf("unsupported language: JavaScript")
+	if routine.RemoteFunctionOptions != nil {
+		return fmt.Errorf("%w: unsupported: remote functions", ErrInvalidRoutine)
+	}
+	language := routine.Language
+	if language == "" {
+		language = string(LanguageTypeSQL)
+	}
+	switch {
+	case strings.EqualFold(language, string(LanguageTypeSQL)):
+	case strings.EqualFold(language, string(LanguageTypeJavaScript)):
+		return fmt.Errorf("%w: unsupported language: JavaScript", ErrInvalidRoutine)
 	default:
-		return fmt.Errorf("invalid language %s", routine.Language)
+		return fmt.Errorf("%w: invalid language %s", ErrInvalidRoutine, language)
 	}
 	args := make([]string, 0, len(routine.Arguments))
 	for _, arg := range routine.Arguments {
+		if arg == nil {
+			return fmt.Errorf("%w: invalid argument: null argument", ErrInvalidRoutine)
+		}
 		if arg.Name == "" {
-			return fmt.Errorf("invalid argument: missing name of argument")
+			return fmt.Errorf("%w: invalid argument: missing name of argument", ErrInvalidRoutine)
 		}
 		if arg.DataType == nil {
-			return fmt.Errorf("invalid argument: missing data type for %s", arg.Name)
+			return fmt.Errorf("%w: invalid argument: missing data type for %s", ErrInvalidRoutine, arg.Name)
 		}
-		args = append(args, fmt.Sprintf("%s %s", arg.Name, arg.DataType.TypeKind))
+		if !routineArgumentName.MatchString(arg.Name) {
+			return fmt.Errorf("%w: invalid argument name %q", ErrInvalidRoutine, arg.Name)
+		}
+		signature, err := routineTypeSignature(arg.DataType)
+		if err != nil {
+			return err
+		}
+		args = append(args, fmt.Sprintf("%s %s", quoteRoutineName(arg.Name), signature))
 	}
 	var retType string
 	if routine.ReturnType != nil {
-		retType = fmt.Sprintf(" RETURNS %s", routine.ReturnType.TypeKind)
+		signature, err := routineTypeSignature(routine.ReturnType)
+		if err != nil {
+			return err
+		}
+		retType = fmt.Sprintf(" RETURNS %s", signature)
 	}
 	if routine.DefinitionBody == "" {
-		return fmt.Errorf("invalid body: missing function body")
+		return fmt.Errorf("%w: invalid body: missing function body", ErrInvalidRoutine)
 	}
 	routinePath, err := r.routinePath(ref.ProjectId, ref.DatasetId, ref.RoutineId)
 	if err != nil {
-		return err
+		return errors.Join(ErrInvalidRoutine, err)
 	}
 	query := fmt.Sprintf(
-		"%s `%s`(%s)%s AS (%s)",
+		"%s `%s`(%s)%s AS (%s\n)",
 		routineType,
 		routinePath,
 		strings.Join(args, ", "),
@@ -845,6 +977,9 @@ func (r *Repository) AddRoutineByMetaData(ctx context.Context, tx *connection.Tx
 		routine.DefinitionBody,
 	)
 	if _, err := tx.Tx().ExecContext(ctx, query); err != nil {
+		if isDefinitionError(err) {
+			err = errors.Join(ErrInvalidRoutine, err)
+		}
 		return fmt.Errorf("failed to create function %s: %w", query, err)
 	}
 	return nil

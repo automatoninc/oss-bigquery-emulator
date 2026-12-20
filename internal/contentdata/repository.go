@@ -102,6 +102,22 @@ func (r *Repository) routinePath(projectID, datasetID, routineID string) (string
 	return strings.Join(routinePath, "."), nil
 }
 
+// validateFieldNames checks the name of every field, including the fields nested in a RECORD.
+func validateFieldNames(fields []*bigqueryv2.TableFieldSchema) error {
+	for _, field := range fields {
+		if field == nil {
+			return fmt.Errorf("schema has a null field")
+		}
+		if err := validateIdent("column", field.Name); err != nil {
+			return err
+		}
+		if err := validateFieldNames(field.Fields); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Repository) CreateTable(ctx context.Context, tx *connection.Tx, table *bigqueryv2.Table) error {
 	if err := tx.ContentRepoMode(); err != nil {
 		return err
@@ -114,15 +130,15 @@ func (r *Repository) CreateTable(ctx context.Context, tx *connection.Tx, table *
 		return fmt.Errorf("TableReference is nil")
 	}
 	fields := make([]string, 0, len(table.Schema.Fields))
+	if err := validateFieldNames(table.Schema.Fields); err != nil {
+		return errors.Join(ErrInvalidSchema, err)
+	}
 	for _, field := range table.Schema.Fields {
-		if err := validateIdent("column", field.Name); err != nil {
-			return err
-		}
 		fields = append(fields, fmt.Sprintf("`%s` %s", escapeIdent(field.Name), r.encodeSchemaField(field)))
 	}
 	tablePath, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	if err != nil {
-		return err
+		return errors.Join(ErrInvalidSchema, err)
 	}
 	query := fmt.Sprintf("CREATE TABLE `%s` (%s)", tablePath, strings.Join(fields, ","))
 	if _, err := tx.Tx().ExecContext(ctx, query); err != nil {
@@ -792,6 +808,10 @@ const (
 // ErrInvalidRoutine marks a routine definition that the emulator rejects, such as a language it cannot run or a body it
 // cannot parse. A client must not retry the request.
 var ErrInvalidRoutine = errors.New("invalid routine")
+
+// ErrInvalidSchema marks a table schema or table identifier that the emulator rejects. A client must not retry the
+// request.
+var ErrInvalidSchema = errors.New("invalid schema")
 
 // isDefinitionError reports whether the engine rejected the routine definition itself, as opposed to failing for a
 // reason that has nothing to do with the request.
